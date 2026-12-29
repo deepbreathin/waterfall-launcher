@@ -15,6 +15,10 @@ screen itself stays nearly empty.
 Letters are ordered by how often you open each app. Allow "Usage access" (long-press home, then
 "Order letters by most used") and the order is right from day one.
 
+Some phones (OxygenOS) cover the home screen with a blank one for about a second after a swipe home.
+Allow "Display over other apps" (long-press home, then "Show home sooner after a swipe") and Waterfall
+shows and answers during that second too.
+
 ## Install
 
 Build the APK (see below), install it, then set Waterfall as your home app

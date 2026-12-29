@@ -30,8 +30,6 @@ class LetterStrip(ctx: Context) : View(ctx) {
     private var amount = 0f
     private var anim: ValueAnimator? = null
 
-    init { setLayerType(LAYER_TYPE_HARDWARE, null) }
-
     /** The band the letters span: sits low so the top letters are in easy thumb reach. */
     fun top() = height * 0.25f
     fun bottom() = height * 0.95f

@@ -6,10 +6,13 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.LauncherApps
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.drawable.Drawable
 import android.os.Process
 import org.json.JSONArray
 import org.json.JSONException
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Every launchable app, grouped by first letter and, within a letter, most-used first, so the ones
@@ -17,28 +20,50 @@ import org.json.JSONException
  * opened it, plus Android's usage stats when "Usage access" is allowed (so the order is right from
  * day one instead of starting alphabetical).
  */
-class AppIndex(private val ctx: Context) {
+class AppIndex(context: Context) {
+
+    private val ctx = context.applicationContext   // the app list outlives any one activity
 
     class App(val label: String, val component: ComponentName, private val fetchIcon: () -> Drawable?) {
         val key = component.flattenToString()
         val letter = label.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()
             ?.let { if (it in 'A'..'Z') it.toString() else "#" } ?: "#"
 
-        @Volatile private var icon: Drawable? = null
+        fun cachedIcon(): Bitmap? = icons[key]
 
-        fun cachedIcon(): Drawable? = icon?.let { it.constantState?.newDrawable() ?: it }
-
-        fun loadIcon() {
-            if (icon == null) icon = try { fetchIcon() } catch (_: Exception) { null }
+        /** Draws the icon once at the size it is shown; the full-size original is not kept. */
+        fun loadIcon(size: Int) {
+            if (icons.containsKey(key)) return
+            val drawable = try { fetchIcon() } catch (_: Exception) { null } ?: return
+            val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            drawable.setBounds(0, 0, size, size)
+            drawable.draw(Canvas(bitmap))
+            bitmap.prepareToDraw()
+            icons[key] = bitmap
         }
+    }
+
+    companion object {
+        // Kept for the life of the process, so a rebuilt home screen starts with its apps and icons.
+        private val icons = ConcurrentHashMap<String, Bitmap>()
+        private var iconSize = 0
+        private var lastApps: List<App> = emptyList()
+        private var lastUsage: Map<String, Long> = emptyMap()
     }
 
     private val la = ctx.getSystemService(LauncherApps::class.java)
     private val prefs = ctx.getSharedPreferences("launcher", Context.MODE_PRIVATE)
     private val catalogPrefs by lazy { ctx.getSharedPreferences("app_catalog", Context.MODE_PRIVATE) }
     private val locale by lazy { ctx.resources.configuration.locales.toLanguageTags() }
-    var apps: List<App> = emptyList()
-    var usage: Map<String, Long> = emptyMap()   // package → recent foreground ms
+    var apps: List<App> = lastApps; set(v) { field = v; lastApps = v }
+    var usage: Map<String, Long> = lastUsage; set(v) { field = v; lastUsage = v }   // package → recent foreground ms
+
+    fun useIconSize(size: Int) {
+        if (iconSize != size) icons.clear()
+        iconSize = size
+    }
+
+    fun forgetIcons(packageName: String) { icons.keys.removeAll { it.startsWith("$packageName/") } }
 
     fun loadApps(): List<App> =
         la.getActivityList(null, Process.myUserHandle())

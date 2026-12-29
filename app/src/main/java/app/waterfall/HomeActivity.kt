@@ -11,10 +11,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
+import android.os.Looper
+import android.os.MessageQueue
+import android.os.Process
 import android.os.SystemClock
 import android.text.Editable
 import android.text.TextWatcher
@@ -61,6 +67,9 @@ class HomeActivity : Activity() {
         private const val HOST_ID = 2048
         private const val PICK = 1; private const val CONFIGURE = 2; private const val PICK_SIDE = 3; private const val CONFIGURE_SIDE = 4
         private const val SECTION_ROWS = 12
+        private const val ICON_DP = 42
+        private const val GESTURE_HOME = "gesture_nav_contract_v1"
+        private const val ROWS_PER_IDLE = 3
         private const val USAGE_REFRESH_MS = 30 * 60_000L
         private val widgetWorker = Executors.newSingleThreadExecutor()
     }
@@ -83,11 +92,14 @@ class HomeActivity : Activity() {
     private lateinit var allWrap: LinearLayout
     private lateinit var search: EditText
     private lateinit var strip: LetterStrip
+    private val arrival by lazy { Arrival(this) { root } }
+    private var resumed = false
     private lateinit var side: View
     private var sideShown = false
     private var pendingWidget = -1
     private val catalogWorker = Executors.newSingleThreadExecutor()
     private val iconWorker = Executors.newSingleThreadExecutor()
+    private val preloadWorker = Executors.newSingleThreadExecutor()
     private var pendingApps: List<AppIndex.App>? = null
     private var usageRequestedAt: Long? = null
     private var widgetsStarted = false
@@ -118,7 +130,10 @@ class HomeActivity : Activity() {
     }
 
     private val packages = object : BroadcastReceiver() {
-        override fun onReceive(c: Context, i: Intent) { reload() }
+        override fun onReceive(c: Context, i: Intent) {
+            i.data?.schemeSpecificPart?.let(index::forgetIcons)
+            reload()
+        }
     }
 
     override fun onCreate(b: Bundle?) {
@@ -126,8 +141,8 @@ class HomeActivity : Activity() {
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
         window.setFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
-        index = AppIndex(this)
-        catalogWorker.execute {
+        index = AppIndex(this).apply { useIconSize(dp(ICON_DP)) }
+        if (index.apps.isEmpty()) catalogWorker.execute {
             index.restoreApps()?.let { apps -> runOnUiThread { publishApps(apps) } }
         }
         host = object : AppWidgetHost(this, HOST_ID) {
@@ -142,15 +157,25 @@ class HomeActivity : Activity() {
             addAction(Intent.ACTION_PACKAGE_ADDED); addAction(Intent.ACTION_PACKAGE_REMOVED)
             addAction(Intent.ACTION_PACKAGE_CHANGED); addDataScheme("package")
         })
-        refreshHome()
+        if (index.apps.isNotEmpty()) publishApps(index.apps) else refreshHome()
         reload()
     }
 
+    /** Folding or unfolding: the views stretch to the new screen, so nothing is rebuilt. */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        closeAll()
+        allWrap.setPadding(dp(40), dp(56), dp(24), tail())
+    }
+
     override fun onDestroy() {
+        arrival.cancel()
         unregisterReceiver(packages)
         appearancePrefs.unregisterOnSharedPreferenceChangeListener(appearanceChanged)
         catalogWorker.shutdownNow()
         iconWorker.shutdownNow()
+        preloadWorker.shutdownNow()
+        Looper.myQueue().removeIdleHandler(rowBuilder)
         super.onDestroy()
     }
 
@@ -163,7 +188,13 @@ class HomeActivity : Activity() {
         } }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) arrival.end()
+    }
+
     override fun onStop() {
+        arrival.cancel()
         widgetsStarted = false
         if (widgetsListening) {
             widgetsListening = false
@@ -174,6 +205,7 @@ class HomeActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         sendBroadcast(Intent(HOME_VISIBLE).putExtra("visible", true))
         if (!strip.fingerDown && (section.visibility == View.VISIBLE || allList.visibility != View.GONE)) closeAll()
         refreshUsage()
@@ -181,6 +213,9 @@ class HomeActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        resumed = false
+        // Android pauses and resumes home for an instant while it arrives; anything longer is a real departure.
+        root.postDelayed({ if (!resumed) arrival.cancel() }, 40)
         if (strip.fingerDown) closeAll()
         sendBroadcast(Intent(HOME_VISIBLE).putExtra("visible", false))
     }
@@ -188,6 +223,8 @@ class HomeActivity : Activity() {
     /** Home pressed again while already home: back to the plain home page. */
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
+        // The system swiped home (its intent carries the gesture extras) and is still animating.
+        if (intent?.hasExtra(GESTURE_HOME) == true) arrival.begin()
         if (!strip.fingerDown) closeAll()
         if (side.visibility == View.VISIBLE) {
             side.animate().cancel()
@@ -221,6 +258,25 @@ class HomeActivity : Activity() {
         if (strip.fingerDown && strip.bubble == null) pickLetter(stripY)
         favouritesShown = null
         refreshHome()
+        prepareRows(apps)
+    }
+
+    /** Has every icon and list row ready before a finger asks for them, without holding up the screen. */
+    private fun prepareRows(apps: List<AppIndex.App>) {
+        val first = index.favourites()
+        preloadWorker.execute {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            for (a in first + apps) { if (Thread.interrupted()) return@execute; a.loadIcon(dp(ICON_DP)) }
+        }
+        Looper.myQueue().removeIdleHandler(rowBuilder)
+        Looper.myQueue().addIdleHandler(rowBuilder)
+    }
+
+    private val rowBuilder = MessageQueue.IdleHandler {
+        val missing = index.apps.asSequence().filter { it.key !in allRows }.take(ROWS_PER_IDLE).toList()
+        for (a in missing) allRows[a.key] = row(label = true)
+        if (missing.isNotEmpty()) root.post {}   // wakes the queue so the next few follow
+        missing.isNotEmpty()
     }
 
     private fun refreshUsage() {
@@ -313,6 +369,11 @@ class HomeActivity : Activity() {
         strip = LetterStrip(this).apply { alpha = 0f; textScale = this@HomeActivity.textScale }
         homePage.addView(strip, FrameLayout.LayoutParams(-1, -1, Gravity.END))   // full width: on home, the right half picks letters
         stripTouch()
+        // The letters sit where Android looks for a back swipe, and it holds touches there until it is
+        // sure they aren't one. Claim the edge so the letters answer at once (a home screen may claim all of it).
+        strip.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            if (Build.VERSION.SDK_INT >= 29) v.systemGestureExclusionRects = listOf(Rect(v.width - dp(72), 0, v.width, v.height))
+        }
 
         side = buildSide().apply { visibility = View.INVISIBLE }
         root.addView(homePage, FrameLayout.LayoutParams(-1, -1))
@@ -328,7 +389,7 @@ class HomeActivity : Activity() {
         addView(ImageView(context).apply {
             colorFilter = appIconFilter
             appIcons.add(this)
-        }, LinearLayout.LayoutParams(dp(42), dp(42)))
+        }, LinearLayout.LayoutParams(dp(ICON_DP), dp(ICON_DP)))
         if (label) addView(label(19f, 500).apply { setPadding(dp(20), 0, 0, 0); isSingleLine = false; maxLines = 2 },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         setOnClickListener {
@@ -347,11 +408,11 @@ class HomeActivity : Activity() {
         (r.getChildAt(1) as? TextView)?.text = a.label
         val image = r.getChildAt(0) as ImageView
         val icon = a.cachedIcon()
-        image.setImageDrawable(icon)
+        image.setImageBitmap(icon)
         if (icon == null) iconWorker.execute {
-            a.loadIcon()
+            a.loadIcon(dp(ICON_DP))
             runOnUiThread {
-                if (!isDestroyed && r.tag === a) image.setImageDrawable(a.cachedIcon())
+                if (!isDestroyed && r.tag === a) image.setImageBitmap(a.cachedIcon())
             }
         }
     }
@@ -558,11 +619,17 @@ class HomeActivity : Activity() {
     /** The full list is built once per app-list load and then only shown/filtered. */
     private fun buildAll() {
         if (allBuiltFor === index.apps) return
-        allColumn.removeAllViews(); allRows.clear(); allHeaders.clear()
+        allColumn.removeAllViews(); allHeaders.clear()
+        allRows.keys.retainAll(index.apps.mapTo(HashSet()) { it.key })
         for (l in index.letters()) {
             val header = label(28f, 750).apply { text = l; setPadding(0, dp(18), 0, dp(10)) }
             allColumn.addView(header); allHeaders[l] = header
-            for (a in index.section(l)) allColumn.addView(row(label = true).also { bind(it, a); allRows[a.key] = it })
+            for (a in index.section(l)) {
+                val r = allRows.getOrPut(a.key) { row(label = true) }
+                r.visibility = View.VISIBLE   // a past search may have hidden it
+                bind(r, a)
+                allColumn.addView(r)
+            }
         }
         allBuiltFor = index.apps
     }
@@ -693,6 +760,7 @@ class HomeActivity : Activity() {
         PopupMenu(this, v).apply {
             menu.add("Add a widget")
             if (index.widgetIds().isNotEmpty()) menu.add("Remove widgets")
+            if (!android.provider.Settings.canDrawOverlays(this@HomeActivity)) menu.add("Show home sooner after a swipe")
             if (!index.usageAllowed()) menu.add("Order letters by most used")
             menu.add("Default home app")
             menu.add("Waterfall settings")
@@ -701,6 +769,8 @@ class HomeActivity : Activity() {
                     "Add a widget" -> pickWidget()
                     "Remove widgets" -> { index.widgetIds().forEach { id -> host.deleteAppWidgetId(id) }; index.setWidgetIds(emptyList()); fillWidgets() }
                     "Order letters by most used" -> open(Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                    "Show home sooner after a swipe" -> open(Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        android.net.Uri.parse("package:$packageName")))
                     "Default home app" -> open(Intent(android.provider.Settings.ACTION_HOME_SETTINGS))
                     "Waterfall settings" -> open(Intent(this@HomeActivity, SettingsActivity::class.java))
                 }
